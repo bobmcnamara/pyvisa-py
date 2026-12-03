@@ -4,6 +4,7 @@ Python implementation of HiSLIP protocol.  Based on the HiSLIP spec:
 http://www.ivifoundation.org/downloads/Class%20Specifications/IVI-6.1_HiSLIP-1.1-2024-02-24.pdf
 """
 
+import math
 import queue
 import select
 import socket
@@ -12,7 +13,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from pyvisa_py.common import LOGGER, BytesBuffer, MutableBytesBuffer, connect_timeout
 
@@ -134,6 +135,31 @@ class HiSLIPInterruptedError(Exception):
         super().__init__(f"HiSLIP I/O terminated (message_id={message_id:#x})")
 
 
+# poll() takes a C int of milliseconds, so this is the longest wait it accepts
+# (about 24.8 days). VI_TMO_INFINITE is 0xFFFFFFFF ms, which overflows it.
+_MAX_POLL_MS = (1 << 31) - 1
+
+
+def wait_readable(
+    socks: Sequence[socket.socket], timeout: Optional[float]
+) -> List[socket.socket]:
+    """Return the sockets in 'socks' that are readable within 'timeout' seconds.
+
+    Uses poll() where available, since select() cannot handle file descriptors
+    >= FD_SETSIZE (typically 1024). Where poll() does not exist (Windows),
+    select() is used.
+    """
+    if not hasattr(select, "poll"):
+        return select.select(list(socks), [], [], timeout)[0]
+    poller = select.poll()
+    for sock in socks:
+        poller.register(sock.fileno(), select.POLLIN)
+    # Clamp the timeout to the largest value poll() accepts.
+    ms = None if timeout is None else min(math.ceil(timeout * 1000), _MAX_POLL_MS)
+    ready = {fd for fd, _ in poller.poll(ms)}
+    return [sock for sock in socks if sock.fileno() in ready]
+
+
 class CancellableSocket(socket.socket):
     """Socket subclass that supports cross-thread cancellation via select().
 
@@ -169,7 +195,7 @@ class CancellableSocket(socket.socket):
         if not self._cancel_enabled:
             return super().recv_into(buffer, nbytes, flags)
         timeout = self.gettimeout()
-        readable, _, _ = select.select([self, self._cancel_r], [], [], timeout)
+        readable = wait_readable([self, self._cancel_r], timeout)
         if not readable:
             raise socket.timeout("timed out")
         if self._cancel_r in readable:
@@ -571,7 +597,7 @@ class AsyncChannel:
         while len(data) < size:
             if self._stop.is_set():
                 raise OSError("async channel stopped")
-            readable, _, _ = select.select([self._sock], [], [], 0.5)
+            readable = wait_readable([self._sock], 0.5)
             if not readable:
                 continue
             chunk = self._sock.recv(size - len(data))
@@ -783,55 +809,70 @@ class Instrument:
         # does for the other TCP transports.
         connecting = connect_timeout(open_timeout)
 
-        # open the synchronous socket and send an initialize packet
-        raw_sync = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw_sync.settimeout(connecting)
-        raw_sync.connect((ip_addr, port))
-        raw_sync.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw_sync: Optional[socket.socket] = None
+        raw_async: Optional[socket.socket] = None
+        channel: Optional[AsyncChannel] = None
+        try:
+            # open the synchronous socket and send an initialize packet.
+            # create_connection resolves the host, so IPv6 addresses work too.
+            raw_sync = socket.create_connection((ip_addr, port), timeout=connecting)
+            raw_sync.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-        # Wrap with CancellableSocket for viTerminate() support.
-        # The wrapper interposes select() on recv_into() so that a cancel()
-        # call from another thread can unblock a pending read.
-        self._sync: CancellableSocket = CancellableSocket(raw_sync)
+            # Wrap with CancellableSocket for viTerminate() support.
+            # The wrapper interposes wait_readable() on recv_into() so that a
+            # cancel() call from another thread can unblock a pending read.
+            self._sync: CancellableSocket = CancellableSocket(raw_sync)
 
-        init = self.initialize(sub_address=sub_address.encode("ascii"))
-        if init.overlap != 0:
-            print("**** prefer overlap = %d" % init.overlap)
-        # We set the user timeout once we managed to initialize the connection.
-        self._sync.settimeout(timeout)
+            init = self.initialize(sub_address=sub_address.encode("ascii"))
+            if init.overlap != 0:
+                print("**** prefer overlap = %d" % init.overlap)
+            # We set the user timeout once we managed to initialize the connection.
+            self._sync.settimeout(timeout)
 
-        # open the asynchronous socket and send an initialize packet
-        self._async = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._async.settimeout(connecting)
-        self._async.connect((ip_addr, port))
-        self._async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._async_init = self.async_initialize(session_id=init.session_id)
-        # We set the user timeout once we managed to initialize the connection.
-        self._async.settimeout(timeout)
+            # open the asynchronous socket and send an initialize packet
+            raw_async = socket.create_connection((ip_addr, port), timeout=connecting)
+            self._async = raw_async
+            raw_async.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._async_init = self.async_initialize(session_id=init.session_id)
+            # We set the user timeout once we managed to initialize the connection.
+            raw_async.settimeout(timeout)
 
-        self._async_channel = AsyncChannel(
-            self._async,
-            event_callback=event_callback,
-            interrupt_callback=interrupt_callback,
-        )
-        # The thread is started in the AsyncChannel constructor,
-        # so we don't need to start it here.
+            channel = AsyncChannel(
+                raw_async,
+                event_callback=event_callback,
+                interrupt_callback=interrupt_callback,
+            )
+            self._async_channel = channel
+            # The thread is started in the AsyncChannel constructor,
+            # so we don't need to start it here.
 
-        # initialize variables
-        self.max_msg_size = DEFAULT_MAX_MSG_SIZE
-        self.keepalive = False
-        self.timeout = timeout
-        self._rmt = 0
-        self._message_id = 0xFFFF_FF00
-        self._last_message_id: Optional[int] = None
-        self._feature_bitmap = 0
-        self._msg_type: str = ""
-        self._payload_remaining: int = 0
-        self._last_read_rmt = False
-        self._last_read_termchar = False
-        self._receiving = threading.Event()
-        self._receive_state_lock = threading.Lock()
-        self._status_query_lock = threading.Lock()
+            # initialize variables
+            self.max_msg_size = DEFAULT_MAX_MSG_SIZE
+            self.keepalive = False
+            self.timeout = timeout
+            self._rmt = 0
+            self._message_id = 0xFFFF_FF00
+            self._last_message_id: Optional[int] = None
+            self._feature_bitmap = 0
+            self._msg_type: str = ""
+            self._payload_remaining: int = 0
+            self._last_read_rmt = False
+            self._last_read_termchar = False
+            self._receiving = threading.Event()
+            self._receive_state_lock = threading.Lock()
+            self._status_query_lock = threading.Lock()
+        except BaseException:
+            # Do not leak the sockets (or the async reader thread) if opening
+            # the session fails part-way through.
+            if channel is not None:
+                channel.close()
+            for sock in (raw_async, getattr(self, "_sync", None), raw_sync):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            raise
 
     # ================ #
     # MEMBER FUNCTIONS #
@@ -1353,7 +1394,7 @@ class Instrument:
     def _receive_device_clear_ack(self, wait: bool) -> Optional[int]:
         self._discard_pending_sync_payload()
         while True:
-            if not wait and not select.select([self._sync], [], [], 0)[0]:
+            if not wait and not wait_readable([self._sync], 0):
                 return None
 
             response = RxHeader(self._sync)
